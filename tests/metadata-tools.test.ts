@@ -24,13 +24,27 @@ function fixture(id: string): DatabaseConnection {
 
 function mockDatabase(query: (sql: string, values?: unknown[]) => unknown[] | Promise<unknown[]>) {
   mock.method(mysql, 'createPool', () => ({
-    getConnection: async () => ({
-      query: async (options: { sql: string; timeout: number }, values?: unknown[]) => {
-        assert.equal(options.timeout, 30_000)
-        return [await query(options.sql, values), []]
-      },
-      release() {},
-    }),
+    getConnection: async () => {
+      let readOnlySet = false
+      let timeoutSet = false
+      return {
+        query: async (options: { sql: string; timeout: number }, values?: unknown[]) => {
+          assert.equal(options.timeout, 30_000)
+          if (options.sql === 'SET SESSION TRANSACTION READ ONLY') {
+            readOnlySet = true
+            return [[], []]
+          }
+          if (options.sql === 'SET SESSION max_execution_time = 30000') {
+            timeoutSet = true
+            return [[], []]
+          }
+          assert.equal(readOnlySet, true, `expected READ ONLY session guard before: ${options.sql}`)
+          assert.equal(timeoutSet, true, `expected max_execution_time session guard before: ${options.sql}`)
+          return [await query(options.sql, values), []]
+        },
+        release() {},
+      }
+    },
     async end() {},
   }) as any)
 }

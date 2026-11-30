@@ -63,19 +63,212 @@ export function resolvePoolPolicy(connection: DatabaseConnection, env: NodeJS.Pr
   }
 }
 
+type SessionMode = 'readonly' | 'write'
+type ServerTimeoutDialect = 'mysql' | 'mariadb' | 'unsupported'
+
+const KILL_QUERY_TIMEOUT_MS = 2_000
 const pools = new Map<string, mysql.Pool>()
 const poolFingerprints = new Map<string, string>()
+const poolConnections = new WeakMap<mysql.Pool, DatabaseConnection>()
+const poolTimeoutDialects = new WeakMap<mysql.Pool, ServerTimeoutDialect>()
+const connectionSessionStates = new WeakMap<object, { mode: SessionMode; timeoutMs: number }>()
 
-/** Metadata/profiling queries get the same deadline as user-confirmed SQL. */
-async function queryWithTimeout(pool: mysql.Pool, sql: string, values?: unknown[]) {
-  const connection = await pool.getConnection()
-  let destroyed = false
+function mysqlErrorMeta(error: unknown): { code: string; errno?: number } {
+  const err = error as { code?: string; errno?: number } | null
+  return { code: err?.code ?? '', errno: err?.errno }
+}
+
+function isUnknownSystemVariableError(error: unknown): boolean {
+  const { code, errno } = mysqlErrorMeta(error)
+  return code === 'ER_UNKNOWN_SYSTEM_VARIABLE' || errno === 1193
+}
+
+function isUnsupportedSessionTimeoutError(error: unknown): boolean {
+  const { code, errno } = mysqlErrorMeta(error)
+  return (
+    isUnknownSystemVariableError(error)
+    || code === 'ER_SPECIFIC_ACCESS_DENIED_ERROR'
+    || errno === 1227
+    || code === 'ER_OPTION_PREVENTS_STATEMENT'
+    || errno === 1290
+  )
+}
+
+/**
+ * Enforce server-side statement execution timeout on the MySQL session.
+ * Falls back to MariaDB's max_statement_time, or to client timeout + KILL QUERY
+ * when the database engine or proxy does not support session timeout variables.
+ */
+async function applyServerExecutionTimeout(
+  pool: mysql.Pool,
+  conn: mysql.PoolConnection,
+  timeoutMs: number,
+): Promise<void> {
+  const dialect = poolTimeoutDialects.get(pool) ?? 'mysql'
+  if (dialect === 'unsupported') return
+
+  const safeMs = Math.max(1, Math.trunc(timeoutMs))
+  const safeSeconds = Number((safeMs / 1000).toFixed(3))
+
+  if (dialect === 'mariadb') {
+    try {
+      await conn.query({ sql: `SET SESSION max_statement_time = ${safeSeconds}`, timeout: safeMs })
+      return
+    } catch (error) {
+      if (isUnsupportedSessionTimeoutError(error)) {
+        poolTimeoutDialects.set(pool, 'unsupported')
+        console.warn('[database] Session query timeout variable unsupported; relying on client timeout + KILL QUERY')
+        return
+      }
+      throw error
+    }
+  }
+
   try {
-    return await connection.query({ sql, timeout: QUERY_TIMEOUT_MS }, values)
+    await conn.query({ sql: `SET SESSION max_execution_time = ${safeMs}`, timeout: safeMs })
+    poolTimeoutDialects.set(pool, 'mysql')
   } catch (error) {
-    if ((error as { code?: string })?.code === 'PROTOCOL_SEQUENCE_TIMEOUT') {
+    if (isUnknownSystemVariableError(error)) {
+      try {
+        await conn.query({ sql: `SET SESSION max_statement_time = ${safeSeconds}`, timeout: safeMs })
+        poolTimeoutDialects.set(pool, 'mariadb')
+        return
+      } catch (mariaError) {
+        if (isUnsupportedSessionTimeoutError(mariaError)) {
+          poolTimeoutDialects.set(pool, 'unsupported')
+          console.warn('[database] Session query timeout variable unsupported; relying on client timeout + KILL QUERY')
+          return
+        }
+        throw mariaError
+      }
+    }
+    if (isUnsupportedSessionTimeoutError(error)) {
+      poolTimeoutDialects.set(pool, 'unsupported')
+      console.warn('[database] Session query timeout variable unsupported; relying on client timeout + KILL QUERY')
+      return
+    }
+    throw error
+  }
+}
+
+/**
+ * Apply database-layer session guardrails (transaction access mode + server-side
+ * execution timeout) before running queries on a checked-out pool connection.
+ */
+async function configureSessionGuard(
+  pool: mysql.Pool,
+  conn: mysql.PoolConnection,
+  mode: SessionMode,
+  options: { timeoutMs?: number; force?: boolean } = {},
+): Promise<void> {
+  const timeoutMs = options.timeoutMs ?? QUERY_TIMEOUT_MS
+  const existing = connectionSessionStates.get(conn)
+  if (!options.force && existing && existing.mode === mode && existing.timeoutMs === timeoutMs) {
+    return
+  }
+
+  connectionSessionStates.delete(conn)
+  const txSql = mode === 'write'
+    ? 'SET SESSION TRANSACTION READ WRITE'
+    : 'SET SESSION TRANSACTION READ ONLY'
+  await conn.query({ sql: txSql, timeout: timeoutMs })
+  await applyServerExecutionTimeout(pool, conn, timeoutMs)
+  connectionSessionStates.set(conn, { mode, timeoutMs })
+}
+
+/**
+ * Best-effort server-side cancellation via a short-lived dedicated connection so
+ * single-connection pools (e.g. serverless demo DB) cannot deadlock on KILL QUERY.
+ */
+async function killServerQuery(connection: DatabaseConnection | undefined, threadId: unknown): Promise<void> {
+  if (!connection) return
+  if (typeof threadId !== 'number' || !Number.isSafeInteger(threadId) || threadId <= 0) return
+
+  let killer: mysql.Connection | undefined
+  let timeoutHandle: ReturnType<typeof setTimeout> | undefined
+  let timedOut = false
+
+  const closeKiller = (connToClose?: mysql.Connection) => {
+    if (!connToClose) return
+    try {
+      if (typeof connToClose.destroy === 'function') connToClose.destroy()
+      else void connToClose.end?.().catch(() => {})
+    } catch {
+      // ignore socket cleanup errors
+    }
+  }
+
+  try {
+    const options = {
+      ...databaseConnectionOptions(connection),
+      connectTimeout: KILL_QUERY_TIMEOUT_MS,
+    }
+    const connectAndKill = async () => {
+      const created = await mysql.createConnection(options)
+      if (timedOut) {
+        closeKiller(created)
+        return
+      }
+      killer = created
+      await created.query({ sql: `KILL QUERY ${threadId}`, timeout: KILL_QUERY_TIMEOUT_MS })
+    }
+    const deadline = new Promise<never>((_, reject) => {
+      timeoutHandle = setTimeout(() => {
+        timedOut = true
+        closeKiller(killer)
+        reject(new Error('KILL QUERY timed out'))
+      }, KILL_QUERY_TIMEOUT_MS)
+      timeoutHandle.unref?.()
+    })
+    const killWork = connectAndKill()
+    // Suppress late rejections if the deadline wins first.
+    killWork.catch(() => {})
+    await Promise.race([killWork, deadline])
+  } catch (error) {
+    const { code } = mysqlErrorMeta(error)
+    if (code !== 'ER_NO_SUCH_THREAD') {
+      console.warn('[database] Best-effort KILL QUERY failed:', { code: code || 'UNKNOWN' })
+    }
+  } finally {
+    if (timeoutHandle) clearTimeout(timeoutHandle)
+    closeKiller(killer)
+  }
+}
+
+/** Metadata/profiling queries get the same read-only session guard and deadline as user-confirmed SQL. */
+async function queryWithTimeout(
+  pool: mysql.Pool,
+  sql: string,
+  values?: unknown[],
+  options?: { forceSessionGuard?: boolean },
+) {
+  const connection = await pool.getConnection()
+  const threadId = connection.threadId
+  let destroyed = false
+  let queryInFlight = false
+  const destroyConnection = () => {
+    if (!destroyed) {
       destroyed = true
+      connectionSessionStates.delete(connection)
       connection.destroy()
+    }
+  }
+  try {
+    await configureSessionGuard(pool, connection, 'readonly', {
+      timeoutMs: QUERY_TIMEOUT_MS,
+      force: options?.forceSessionGuard,
+    })
+    queryInFlight = true
+    const result = await connection.query({ sql, timeout: QUERY_TIMEOUT_MS }, values)
+    queryInFlight = false
+    return result
+  } catch (error) {
+    connectionSessionStates.delete(connection)
+    if (mysqlErrorMeta(error).code === 'PROTOCOL_SEQUENCE_TIMEOUT') {
+      destroyConnection()
+      if (queryInFlight) {
+        await killServerQuery(poolConnections.get(pool), threadId)
+      }
     }
     throw error
   } finally {
@@ -256,6 +449,7 @@ export function getPool(connection: DatabaseConnection): mysql.Pool {
 
   pools.set(connection.id, pool)
   poolFingerprints.set(connection.id, fp)
+  poolConnections.set(pool, connection)
   return pool
 }
 
@@ -289,20 +483,40 @@ export async function executeQuery(connection: DatabaseConnection, sql: string, 
   // The final database boundary re-checks trusted server policy even when called outside the RPC.
   const prepared = prepareSqlForExecution(sql, resolveSqlPermission(connection, requestedPermission), MAX_RESULT_ROWS)
   const pool = getPool(connection)
-  const start = Date.now()
+  const sessionMode: SessionMode = prepared.isWrite ? 'write' : 'readonly'
 
   const conn = await pool.getConnection()
+  const threadId = conn.threadId
   let destroyed = false
+  let queryInFlight = false
+  let sessionWriteMode = false
+  let killPromise: Promise<void> | null = null
   let rejectAbort: (error: Error) => void = () => {}
   const aborted = new Promise<never>((_, reject) => { rejectAbort = reject })
+  aborted.catch(() => {})
   const destroyConnection = () => {
     if (!destroyed) {
       destroyed = true
+      connectionSessionStates.delete(conn)
       conn.destroy()
     }
   }
+  const triggerServerKill = () => {
+    if (!killPromise) {
+      killPromise = killServerQuery(connection, threadId)
+    }
+    return killPromise
+  }
+  const raceWithAbort = <T>(promise: Promise<T>): Promise<T> => {
+    if (!signal) return promise
+    promise.catch(() => {})
+    return Promise.race([promise, aborted])
+  }
   const onAbort = () => {
     destroyConnection()
+    if (queryInFlight) {
+      void triggerServerKill()
+    }
     // mysql2 destroy() closes the socket but does not guarantee that an in-flight
     // query promise settles. Stop awaiting it independently of driver callbacks.
     rejectAbort(new Error('SQL request aborted'))
@@ -313,12 +527,21 @@ export async function executeQuery(connection: DatabaseConnection, sql: string, 
       destroyConnection()
       signal.throwIfAborted()
     }
-    const query = conn.query({
+    if (sessionMode === 'write') sessionWriteMode = true
+    await raceWithAbort(configureSessionGuard(pool, conn, sessionMode, {
+      timeoutMs: QUERY_TIMEOUT_MS,
+      force: true,
+    }))
+    signal?.throwIfAborted()
+
+    const start = Date.now()
+    queryInFlight = true
+    const [rows, fields] = await raceWithAbort(conn.query({
       sql: prepared.sql,
       timeout: QUERY_TIMEOUT_MS,
-    })
-    const [rows, fields] = await (signal ? Promise.race([query, aborted]) : query)
+    }))
     signal?.throwIfAborted()
+    queryInFlight = false
 
     const executionTime = Date.now() - start
 
@@ -352,17 +575,31 @@ export async function executeQuery(connection: DatabaseConnection, sql: string, 
       resultLimitApplied: false,
     }
   } catch (error) {
+    connectionSessionStates.delete(conn)
     if (signal?.aborted) {
+      if (queryInFlight) await triggerServerKill()
       const cancelled = new Error(prepared.isWrite
         ? 'SQL 请求已取消；写操作可能已经提交，断开连接不代表回滚，请核对数据库结果'
-        : 'SQL 请求已取消，数据库连接已断开')
+        : 'SQL 请求已取消，数据库连接已断开并尝试终止服务端查询')
       cancelled.name = 'AbortError'
       throw cancelled
     }
-    if ((error as { code?: string })?.code === 'PROTOCOL_SEQUENCE_TIMEOUT') destroyConnection()
+    if (mysqlErrorMeta(error).code === 'PROTOCOL_SEQUENCE_TIMEOUT') {
+      destroyConnection()
+      if (queryInFlight) await triggerServerKill()
+    }
     throw error
   } finally {
     signal?.removeEventListener('abort', onAbort)
+    // Never return a pooled connection in READ WRITE mode.
+    if (!destroyed && sessionWriteMode) {
+      try {
+        await conn.query({ sql: 'SET SESSION TRANSACTION READ ONLY', timeout: QUERY_TIMEOUT_MS })
+        connectionSessionStates.set(conn, { mode: 'readonly', timeoutMs: QUERY_TIMEOUT_MS })
+      } catch {
+        destroyConnection()
+      }
+    }
     if (!destroyed) conn.release()
   }
 }
@@ -866,7 +1103,7 @@ export async function explainQuery(connection: DatabaseConnection, sql: string):
   if (!prepared.isSelect) throw new Error('EXPLAIN 仅支持 SELECT 查询')
 
   const pool = getPool(connection)
-  const [rows] = await queryWithTimeout(pool, `EXPLAIN ${prepared.sql}`)
+  const [rows] = await queryWithTimeout(pool, `EXPLAIN ${prepared.sql}`, undefined, { forceSessionGuard: true })
   const explainRows = rows as Record<string, unknown>[]
 
   if (explainRows.length === 0) return 'EXPLAIN 无结果'

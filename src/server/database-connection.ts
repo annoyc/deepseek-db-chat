@@ -1,6 +1,7 @@
 import { createHash, X509Certificate } from 'node:crypto'
 import type { ConnectionOptions } from 'mysql2/promise'
 import type { DatabaseConnection } from '@/lib/types'
+import { QUERY_TIMEOUT_MS } from '@/lib/constants'
 import { requiresDatabaseTls, validateDatabaseCa } from '@/lib/database-tls'
 
 function configurationError(code: string): never {
@@ -82,4 +83,36 @@ export function databaseConnectionError(error: unknown): string {
     return '当前数据库连接繁忙（已达并发连接上限），请稍后重试'
   }
   return '数据库连接失败，请检查服务状态、连接参数和访问权限'
+}
+
+/** Map SQL execution errors (server timeout, read-only session block, transport saturation) to user-facing messages. */
+export function sqlExecutionError(error: unknown): string {
+  const err = error as { code?: string; errno?: number } | null
+  const code = err?.code ?? ''
+  const errno = err?.errno
+  const timeoutSec = Math.round(QUERY_TIMEOUT_MS / 1000)
+
+  if (code === 'ER_QUERY_TIMEOUT' || errno === 3024 || code === 'ER_STATEMENT_TIMEOUT' || errno === 1969) {
+    return `查询超过数据库服务端执行时间上限（${timeoutSec} 秒）并已自动终止，请缩小时间范围、增加筛选条件或优化查询后重试`
+  }
+  if (code === 'PROTOCOL_SEQUENCE_TIMEOUT') {
+    return `查询超过执行时间上限（${timeoutSec} 秒），已断开连接并尝试终止服务端查询，请缩小时间范围、增加筛选条件或优化查询后重试`
+  }
+  if (code === 'ER_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION' || errno === 1792) {
+    return '当前数据库会话处于只读保护模式，已阻止写入或带副作用的操作'
+  }
+  if ([
+    'ER_CON_COUNT_ERROR',
+    'ER_USER_LIMIT_REACHED',
+    'ER_TOO_MANY_USER_CONNECTIONS',
+    'POOL_ENQUEUELIMIT',
+    'ETIMEDOUT',
+    'ESOCKETTIMEDOUT',
+    'ECONNREFUSED',
+    'ECONNRESET',
+    'PROTOCOL_CONNECTION_LOST',
+  ].includes(code)) {
+    return databaseConnectionError(error)
+  }
+  return error instanceof Error ? error.message : String(error)
 }

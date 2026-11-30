@@ -45,7 +45,7 @@
 
 - ✅ **强制结果上限与截断标识**：`prepareSqlForExecution` 自动改写或追加外层 `LIMIT maxRows + 1`（默认 500 行），通过哨兵行精确区分“刚好 500 行”与“被截断”。
 - ✅ **EXPLAIN 预分析**：提供 `explain_sql` 工具并在前端展示查询计划预警。
-- ✅ **查询取消与超时**：支持 `AbortSignal` 中断已确认 SQL 执行连接，元数据查询与执行查询均有明确超时上限，BigInt 采用 `bigNumberStrings: true` 避免精度丢失。
+- ✅ **查询取消、会话只读与服务端超时**：执行前在 MySQL 会话层强制设置 `SET SESSION TRANSACTION READ ONLY`（授权 DML 结束后还原为 `READ ONLY`）与 `SESSION max_execution_time = 30000`（MariaDB 自动降级为 `max_statement_time`）；支持 `AbortSignal` 取消或客户端超时时销毁连接并尽力发送 `KILL QUERY` 终止服务端线程；BigInt 采用 `bigNumberStrings: true` 避免精度丢失。
 - 🚧 **待加固项**：`src/server/database.ts` 中的连接池与字典缓存 `Map` 目前无容量上限与空闲自动回收（建议引入 LRU + TTL）。
 
 ---
