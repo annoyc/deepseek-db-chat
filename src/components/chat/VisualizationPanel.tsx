@@ -2,7 +2,8 @@ import { createContext, useContext, useMemo, useState, useEffect, useRef } from 
 import { PanelRightClose, Database, Code2, Table2, ChevronDown, ChevronRight, TerminalSquare, Sparkles } from 'lucide-react'
 import type { ChatMessage, SqlResultInfo, AnalysisReport } from '@/lib/types'
 import { ResultTable } from './ResultTable'
-import { ResultChart, analyzeChartData } from './ResultChart'
+import { ResultChart, analyzeChartData, type ChartHint, type ChartType } from './ResultChart'
+import { isKpiResult } from './MetricCards'
 import { AnalysisReportCard } from './AnalysisReportCard'
 import { useChatStore } from '@/hooks/useChat'
 import { CopyButton } from '@/components/ui/copy-button'
@@ -16,29 +17,32 @@ interface VisualizationPanelProps {
   onFocusHandled?: () => void
 }
 
-interface VizItem {
+export interface VizItem {
   id: string
   sql: string
   result: SqlResultInfo
   intentSummary?: string
+  /** All analysis reports tied to this query result (in chronological order). */
+  analysisReports: AnalysisReport[]
+  /** Latest analysis report for convenience (drives chart suggestion upgrade). */
   analysisReport?: AnalysisReport
   timestamp: string
 }
 
-function extractVizItems(messages: ChatMessage[]): VizItem[] {
+export function extractVizItems(messages: ChatMessage[]): VizItem[] {
   const items: VizItem[] = []
   for (let i = 0; i < messages.length; i++) {
     const msg = messages[i]
     if (msg.role !== 'assistant' || !msg.sqlResult) continue
 
-    let report = msg.analysisReport
-    if (!report) {
-      for (let j = i + 1; j < messages.length; j++) {
-        if (messages[j].role === 'assistant' && messages[j].analysisReport) {
-          report = messages[j].analysisReport
-          break
-        }
-        if (messages[j].role === 'assistant' && messages[j].sqlResult) break
+    const reports: AnalysisReport[] = []
+    if (msg.analysisReport) {
+      reports.push(msg.analysisReport)
+    }
+    for (let j = i + 1; j < messages.length; j++) {
+      if (messages[j].role === 'assistant' && messages[j].sqlResult) break
+      if (messages[j].role === 'assistant' && messages[j].analysisReport) {
+        reports.push(messages[j].analysisReport!)
       }
     }
 
@@ -47,7 +51,8 @@ function extractVizItems(messages: ChatMessage[]): VizItem[] {
       sql: msg.sqlResult.executedSql ?? msg.sqlConfirm?.sql ?? '',
       result: msg.sqlResult,
       intentSummary: msg.sqlConfirm?.intent_summary,
-      analysisReport: report,
+      analysisReports: reports,
+      analysisReport: reports.length > 0 ? reports[reports.length - 1] : undefined,
       timestamp: msg.timestamp,
     })
   }
@@ -182,9 +187,39 @@ function VizItemCard({ item, index, isLast, expanded, highlighted, onToggle, onQ
   const [showSql, setShowSql] = useState(false)
   const [showTable, setShowTable] = useState(true)
 
+  const latestSuggestion = useMemo(() => {
+    for (let i = item.analysisReports.length - 1; i >= 0; i--) {
+      const s = item.analysisReports[i].chartSuggestion
+      if (s) return s
+    }
+    return undefined
+  }, [item.analysisReports])
+
+  const chartHint = useMemo<ChartHint | undefined>(() => {
+    const aiColHint = item.result.chartColumnHint
+    if (!latestSuggestion && !aiColHint) return undefined
+    return {
+      xAxis: latestSuggestion?.xAxis,
+      yAxis: latestSuggestion?.yAxis,
+      labelCol: latestSuggestion?.labelCol ?? aiColHint?.labelCol,
+      valueCols: latestSuggestion?.valueCols ?? aiColHint?.valueCols,
+    }
+  }, [latestSuggestion, item.result.chartColumnHint])
+
+  const isKpi = useMemo(() => isKpiResult(item.result), [item.result])
+
   const sqlAnalysis = useMemo(() => {
-    return analyzeChartData(item.result.columns, item.result.rows)
-  }, [item.result])
+    if (isKpi) return null
+    return analyzeChartData(item.result.columns, item.result.rows, chartHint)
+  }, [isKpi, item.result.columns, item.result.rows, chartHint])
+
+  const prefersTableOnly = latestSuggestion?.type === 'table'
+  const showPrimaryChart = Boolean(sqlAnalysis && !prefersTableOnly)
+  const suggestedChartType: ChartType | undefined =
+    latestSuggestion && latestSuggestion.type !== 'table'
+      ? latestSuggestion.type
+      : undefined
+  const chartReason = showPrimaryChart ? latestSuggestion?.reason?.trim() : ''
 
   return (
     <div
@@ -220,9 +255,18 @@ function VizItemCard({ item, index, isLast, expanded, highlighted, onToggle, onQ
           {/* ── Section 1: SQL 执行 ── */}
           <SectionTitle icon={TerminalSquare} title="SQL 执行结果" />
 
-          {sqlAnalysis && (
+          {showPrimaryChart && (
             <div className="rounded-lg border border-line-subtle bg-surface-muted/60 p-2 mb-2">
-              <ResultChart result={item.result} />
+              <ResultChart
+                result={item.result}
+                defaultChartType={suggestedChartType}
+                chartHint={chartHint}
+              />
+              {chartReason && (
+                <p className="mt-1.5 px-1 text-[11px] text-ink-faint leading-relaxed">
+                  推荐理由：{chartReason}
+                </p>
+              )}
             </div>
           )}
 
@@ -258,16 +302,25 @@ function VizItemCard({ item, index, isLast, expanded, highlighted, onToggle, onQ
 
           {showTable && (
             <div className="mt-2 border border-line-subtle rounded-lg overflow-hidden">
-              <ResultTable result={item.result} />
+              <ResultTable result={item.result} hideChartTab={showPrimaryChart} />
             </div>
           )}
 
           {/* ── Section 2: 分析总结 ── */}
-          {item.analysisReport && (
+          {item.analysisReports.length > 0 && (
             <>
               <div className="border-t border-line my-3" />
               <SectionTitle icon={Sparkles} title="分析总结" />
-              <AnalysisReportCard report={item.analysisReport} result={item.result} onQueryClick={onQueryClick} />
+              <div className="space-y-2.5">
+                {item.analysisReports.map((report, rIdx) => (
+                  <AnalysisReportCard
+                    key={`${item.id}-report-${rIdx}`}
+                    report={report}
+                    showChartReason={!showPrimaryChart}
+                    onQueryClick={onQueryClick}
+                  />
+                ))}
+              </div>
             </>
           )}
         </div>

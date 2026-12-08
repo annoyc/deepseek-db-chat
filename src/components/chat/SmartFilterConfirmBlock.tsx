@@ -4,7 +4,15 @@ import { format } from 'date-fns'
 import { zhCN } from 'date-fns/locale'
 import { cn } from '@/lib/utils'
 import { isSubmitKey } from '@/lib/keyboard'
-import type { SmartFilterConfirmInfo, FilterValue } from '@/lib/types'
+import {
+  formatLocalDate,
+  normalizeEnumOptions,
+  parseLocalDate,
+  resolveDateRangeBounds,
+  resolveInitialEnumValue,
+  resolveQuickPickRange,
+} from '@/lib/smart-filter'
+import type { FilterEnumOption, SmartFilterConfirmInfo, FilterValue } from '@/lib/types'
 import { useChatStore } from '@/hooks/useChat'
 import { Button } from '@/components/ui/button'
 import { Calendar } from '@/components/ui/calendar'
@@ -22,11 +30,13 @@ import {
 interface SmartFilterConfirmBlockProps {
   info: SmartFilterConfirmInfo
   messageId: string
+  /** Persisted user-confirmed values so non-pending cards show what was actually submitted. */
+  savedValues?: Record<number, FilterValue>
 }
 
-export function SmartFilterConfirmBlock({ info, messageId }: SmartFilterConfirmBlockProps) {
+export function SmartFilterConfirmBlock({ info, messageId, savedValues }: SmartFilterConfirmBlockProps) {
   const { confirmSmartFilter, cancelSmartFilter, reviseSmartFilter, isStreaming } = useChatStore()
-  const [filterValues, setFilterValues] = useState<Record<number, FilterValue>>({})
+  const [filterValues, setFilterValues] = useState<Record<number, FilterValue>>(() => savedValues ?? {})
   const [feedback, setFeedback] = useState('')
   const feedbackInputRef = useRef<HTMLTextAreaElement>(null)
   const actionSubmittedRef = useRef(false)
@@ -38,27 +48,30 @@ export function SmartFilterConfirmBlock({ info, messageId }: SmartFilterConfirmB
   const isCancelled = info.status === 'cancelled'
   const isRevised = info.status === 'revised'
 
-  // Initialize default values
+  // Initialize default values when pending, or hydrate savedValues for completed cards.
   useEffect(() => {
-    if (!isPending) return
+    if (!isPending) {
+      if (savedValues) setFilterValues(savedValues)
+      return
+    }
     actionSubmittedRef.current = false
     const defaults: Record<number, FilterValue> = {}
     info.suggestedFilters.forEach((filter, index) => {
       switch (filter.type) {
         case 'date_range': {
-          const days = parseRangeDays(filter.defaultRange)
-          const now = new Date()
+          const bounds = resolveDateRangeBounds(filter.dateMin, filter.dateMax)
           defaults[index] = {
-            dateRange: {
-              start: format(new Date(now.getTime() - days * 86400000), 'yyyy-MM-dd'),
-              end: format(now, 'yyyy-MM-dd'),
-            },
+            dateRange: resolveQuickPickRange(filter.defaultRange, bounds),
           }
           break
         }
-        case 'enum_select':
-          defaults[index] = { enumValue: filter.defaultValue ?? '' }
+        case 'enum_select': {
+          const enumOptions = normalizeEnumOptions(filter)
+          defaults[index] = {
+            enumValue: resolveInitialEnumValue(filter.defaultValue, enumOptions),
+          }
           break
+        }
         case 'option_select':
           defaults[index] = { optionValue: filter.defaultValue ?? filter.options?.[0] ?? '' }
           break
@@ -68,7 +81,9 @@ export function SmartFilterConfirmBlock({ info, messageId }: SmartFilterConfirmB
       }
     })
     setFilterValues(defaults)
-  }, [isPending, info.suggestedFilters])
+  }, [isPending, info.suggestedFilters, savedValues])
+
+  const displayedValues = !isPending && savedValues ? savedValues : filterValues
 
   const handleValueChange = useCallback((index: number, value: Partial<FilterValue>) => {
     setFilterValues((prev) => ({
@@ -164,7 +179,7 @@ export function SmartFilterConfirmBlock({ info, messageId }: SmartFilterConfirmB
             key={`${index}-${filter.type}-${filter.table}-${filter.column}`}
             filter={filter}
             index={index}
-            value={filterValues[index]}
+            value={displayedValues[index]}
             onChange={(value) => handleValueChange(index, value)}
             disabled={!isPending}
           />
@@ -276,7 +291,8 @@ function FilterControlRow({ filter, value, onChange, disabled }: FilterControlRo
         {filter.type === 'enum_select' && (
           <FilterCombobox
             label={filter.label}
-            options={filter.enumValues ?? []}
+            options={normalizeEnumOptions(filter)}
+            truncated={filter.enumTruncated}
             value={value?.enumValue}
             onChange={(enumValue) => onChange({ enumValue })}
             disabled={disabled}
@@ -320,11 +336,6 @@ const quickOptions = [
   { range: '1y', label: '近1年' },
 ]
 
-function parseRangeDays(range?: string): number {
-  const daysMap: Record<string, number> = { '7d': 7, '30d': 30, '90d': 90, '1y': 365 }
-  return daysMap[range ?? '7d'] ?? 7
-}
-
 interface DateRangeControlProps {
   label: string
   dateMin?: string
@@ -335,16 +346,19 @@ interface DateRangeControlProps {
   disabled: boolean
 }
 
-function DateRangeControl({ label, value, onChange, disabled }: DateRangeControlProps) {
-  const [startDate, setStartDate] = useState<Date>(value ? new Date(value.start) : new Date())
-  const [endDate, setEndDate] = useState<Date>(value ? new Date(value.end) : new Date())
+function DateRangeControl({ label, dateMin, dateMax, value, onChange, disabled }: DateRangeControlProps) {
+  const bounds = useMemo(() => resolveDateRangeBounds(dateMin, dateMax), [dateMin, dateMax])
+  const [startDate, setStartDate] = useState<Date>(() => parseLocalDate(value?.start) ?? bounds.anchorEnd)
+  const [endDate, setEndDate] = useState<Date>(() => parseLocalDate(value?.end) ?? bounds.anchorEnd)
   const [openStart, setOpenStart] = useState(false)
   const [openEnd, setOpenEnd] = useState(false)
 
   useEffect(() => {
     if (value) {
-      setStartDate(new Date(value.start))
-      setEndDate(new Date(value.end))
+      const parsedStart = parseLocalDate(value.start)
+      const parsedEnd = parseLocalDate(value.end)
+      if (parsedStart) setStartDate(parsedStart)
+      if (parsedEnd) setEndDate(parsedEnd)
     }
   }, [value?.start, value?.end])
 
@@ -355,7 +369,7 @@ function DateRangeControl({ label, value, onChange, disabled }: DateRangeControl
       setOpenStart(false)
       const end = date > endDate ? date : endDate
       setEndDate(end)
-      onChange({ start: format(date, 'yyyy-MM-dd'), end: format(end, 'yyyy-MM-dd') })
+      onChange({ start: formatLocalDate(date), end: formatLocalDate(end) })
     },
     [endDate, onChange],
   )
@@ -367,21 +381,21 @@ function DateRangeControl({ label, value, onChange, disabled }: DateRangeControl
       setOpenEnd(false)
       const start = date < startDate ? date : startDate
       setStartDate(start)
-      onChange({ start: format(start, 'yyyy-MM-dd'), end: format(date, 'yyyy-MM-dd') })
+      onChange({ start: formatLocalDate(start), end: formatLocalDate(date) })
     },
     [startDate, onChange],
   )
 
   const handleQuickPick = useCallback(
     (range: string) => {
-      const now = new Date()
-      const days = parseRangeDays(range)
-      const start = new Date(now.getTime() - days * 86400000)
-      setStartDate(start)
-      setEndDate(now)
-      onChange({ start: format(start, 'yyyy-MM-dd'), end: format(now, 'yyyy-MM-dd') })
+      const picked = resolveQuickPickRange(range, bounds)
+      const parsedStart = parseLocalDate(picked.start)
+      const parsedEnd = parseLocalDate(picked.end)
+      if (parsedStart) setStartDate(parsedStart)
+      if (parsedEnd) setEndDate(parsedEnd)
+      onChange(picked)
     },
-    [onChange],
+    [bounds, onChange],
   )
 
   const formatDate = useCallback((date: Date) => {
@@ -392,53 +406,79 @@ function DateRangeControl({ label, value, onChange, disabled }: DateRangeControl
   }, [])
   const formattedStart = useMemo(() => formatDate(startDate), [startDate, formatDate])
   const formattedEnd = useMemo(() => formatDate(endDate), [endDate, formatDate])
+  const boundsHint = useMemo(() => {
+    if (bounds.minDate && bounds.maxDate) {
+      return `数据范围：${formatLocalDate(bounds.minDate)} ~ ${formatLocalDate(bounds.maxDate)}`
+    }
+    if (bounds.minDate) return `最早数据：${formatLocalDate(bounds.minDate)}`
+    if (bounds.maxDate) return `最新数据：${formatLocalDate(bounds.maxDate)}`
+    return null
+  }, [bounds.minDate, bounds.maxDate])
 
   return (
-    <div className="flex items-center gap-2 py-1.5">
-      <span className="text-xs font-medium text-muted-foreground min-w-[60px]">{label}</span>
-      <div className="flex items-center gap-1.5">
-        <Popover open={openStart} onOpenChange={setOpenStart}>
-          <PopoverTrigger asChild>
-            <Button variant="outline" size="xs" className="font-normal text-xs" disabled={disabled}>
-              <CalendarIcon className="size-3 mr-1" />
-              {formattedStart}
-            </Button>
-          </PopoverTrigger>
-          <PopoverContent className="w-auto p-0" align="start">
-            <Calendar key={startDate.toISOString()} mode="single" selected={startDate} onSelect={handleStartSelect} defaultMonth={startDate} captionLayout="dropdown" />
-          </PopoverContent>
-        </Popover>
+    <div className="py-1.5 space-y-1">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-xs font-medium text-muted-foreground min-w-[60px]">{label}</span>
+        <div className="flex items-center gap-1.5">
+          <Popover open={openStart} onOpenChange={setOpenStart}>
+            <PopoverTrigger asChild>
+              <Button variant="outline" size="xs" className="font-normal text-xs" disabled={disabled}>
+                <CalendarIcon className="size-3 mr-1" />
+                {formattedStart}
+              </Button>
+            </PopoverTrigger>
+            <PopoverContent className="w-auto p-0" align="start">
+              <Calendar key={formatLocalDate(startDate)} mode="single" selected={startDate} onSelect={handleStartSelect} defaultMonth={startDate} captionLayout="dropdown" />
+            </PopoverContent>
+          </Popover>
 
-        <span className="text-xs text-muted-foreground">~</span>
+          <span className="text-xs text-muted-foreground">~</span>
 
-        <Popover open={openEnd} onOpenChange={setOpenEnd}>
-          <PopoverTrigger asChild>
-            <Button variant="outline" size="xs" className="font-normal text-xs" disabled={disabled}>
-              <CalendarIcon className="size-3 mr-1" />
-              {formattedEnd}
-            </Button>
-          </PopoverTrigger>
-          <PopoverContent className="w-auto p-0" align="start">
-            <Calendar key={endDate.toISOString()} mode="single" selected={endDate} onSelect={handleEndSelect} defaultMonth={endDate} captionLayout="dropdown" />
-          </PopoverContent>
-        </Popover>
-      </div>
-
-      {!disabled && (
-        <div className="flex items-center gap-1 ml-1">
-          {quickOptions.map((opt) => (
-            <button
-              key={opt.range}
-              onClick={() => handleQuickPick(opt.range)}
-              className={cn(
-                'text-[11px] px-1.5 py-0.5 rounded-md transition-colors',
-                'text-muted-foreground hover:bg-accent hover:text-accent-foreground',
-              )}
-            >
-              {opt.label}
-            </button>
-          ))}
+          <Popover open={openEnd} onOpenChange={setOpenEnd}>
+            <PopoverTrigger asChild>
+              <Button variant="outline" size="xs" className="font-normal text-xs" disabled={disabled}>
+                <CalendarIcon className="size-3 mr-1" />
+                {formattedEnd}
+              </Button>
+            </PopoverTrigger>
+            <PopoverContent className="w-auto p-0" align="start">
+              <Calendar key={formatLocalDate(endDate)} mode="single" selected={endDate} onSelect={handleEndSelect} defaultMonth={endDate} captionLayout="dropdown" />
+            </PopoverContent>
+          </Popover>
         </div>
+
+        {!disabled && (
+          <div className="flex items-center gap-1 ml-1">
+            {quickOptions.map((opt) => (
+              <button
+                key={opt.range}
+                type="button"
+                onClick={() => handleQuickPick(opt.range)}
+                className={cn(
+                  'text-[11px] px-1.5 py-0.5 rounded-md transition-colors',
+                  'text-muted-foreground hover:bg-accent hover:text-accent-foreground',
+                )}
+              >
+                {opt.label}
+              </button>
+            ))}
+            {bounds.minDate && bounds.maxDate && (
+              <button
+                type="button"
+                onClick={() => handleQuickPick('all')}
+                className={cn(
+                  'text-[11px] px-1.5 py-0.5 rounded-md transition-colors',
+                  'text-muted-foreground hover:bg-accent hover:text-accent-foreground',
+                )}
+              >
+                全部
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+      {boundsHint && (
+        <div className="pl-[68px] text-[11px] text-ink-faint">{boundsHint}</div>
       )}
     </div>
   )
@@ -450,7 +490,8 @@ function DateRangeControl({ label, value, onChange, disabled }: DateRangeControl
 
 interface FilterComboboxProps {
   label: string
-  options: string[]
+  options: Array<string | FilterEnumOption>
+  truncated?: boolean
   value?: string
   onChange: (value: string) => void
   disabled: boolean
@@ -458,17 +499,43 @@ interface FilterComboboxProps {
   placeholder?: string
 }
 
-function FilterCombobox({ label, options, value, onChange, disabled, allowAll, placeholder }: FilterComboboxProps) {
+function FilterCombobox({ label, options, truncated, value, onChange, disabled, allowAll, placeholder }: FilterComboboxProps) {
   const [open, setOpen] = useState(false)
   const [search, setSearch] = useState('')
 
-  const isCustomValue = !!(value && value !== '' && !options.includes(value))
-
-  const showCustomOption = search.trim() !== '' && !options.some(
-    (opt) => opt.toLowerCase() === search.trim().toLowerCase(),
+  const normalizedOptions = useMemo<FilterEnumOption[]>(
+    () => options.map((opt) => (typeof opt === 'string' ? { value: opt } : opt)),
+    [options],
   )
 
-  const displayValue = value || (allowAll ? '全部' : placeholder ?? '选择...')
+  const selectedOption = useMemo(
+    () => (value ? normalizedOptions.find((opt) => opt.value === value) : undefined),
+    [value, normalizedOptions],
+  )
+
+  const isCustomValue = Boolean(value && value !== '' && !selectedOption)
+
+  const searchLower = search.trim().toLowerCase()
+  const showCustomOption = searchLower !== '' && !normalizedOptions.some(
+    (opt) =>
+      opt.value.toLowerCase() === searchLower ||
+      (opt.label && opt.label.toLowerCase() === searchLower),
+  )
+
+  const filteredOptions = useMemo(() => {
+    if (!searchLower) return normalizedOptions
+    return normalizedOptions.filter(
+      (opt) =>
+        opt.value.toLowerCase().includes(searchLower) ||
+        Boolean(opt.label && opt.label.toLowerCase().includes(searchLower)),
+    )
+  }, [normalizedOptions, searchLower])
+
+  const displayValue = selectedOption
+    ? selectedOption.label && selectedOption.label !== selectedOption.value
+      ? `${selectedOption.label} (${selectedOption.value})`
+      : selectedOption.value
+    : value || (allowAll ? '全部' : placeholder ?? '选择...')
 
   return (
     <div className="flex items-center gap-2 py-1.5">
@@ -480,7 +547,7 @@ function FilterCombobox({ label, options, value, onChange, disabled, allowAll, p
             size="xs"
             disabled={disabled}
             className={cn(
-              'font-normal text-xs justify-between gap-1 min-w-[120px] max-w-[200px]',
+              'font-normal text-xs justify-between gap-1 min-w-[120px] max-w-[240px]',
               !value && allowAll && 'text-muted-foreground',
             )}
           >
@@ -488,7 +555,7 @@ function FilterCombobox({ label, options, value, onChange, disabled, allowAll, p
             <ChevronsUpDown className="size-3 shrink-0 opacity-50" />
           </Button>
         </PopoverTrigger>
-        <PopoverContent className="w-[220px] p-0" align="start">
+        <PopoverContent className="w-[240px] p-0" align="start">
           <Command shouldFilter={false}>
             <CommandInput
               placeholder={placeholder ?? '搜索或输入...'}
@@ -508,18 +575,24 @@ function FilterCombobox({ label, options, value, onChange, disabled, allowAll, p
                     全部
                   </CommandItem>
                 )}
-                {options
-                  .filter((opt) => !search || opt.toLowerCase().includes(search.toLowerCase()))
-                  .map((opt) => (
+                {filteredOptions.map((opt) => {
+                  const hasDistinctLabel = Boolean(opt.label && opt.label !== opt.value)
+                  return (
                     <CommandItem
-                      key={opt}
-                      value={opt}
-                      onSelect={() => { onChange(opt); setOpen(false); setSearch('') }}
+                      key={opt.value}
+                      value={opt.value}
+                      onSelect={() => { onChange(opt.value); setOpen(false); setSearch('') }}
                     >
-                      <Check className={cn('size-3 mr-1.5', value === opt ? 'opacity-100' : 'opacity-0')} />
-                      <span className="truncate">{opt}</span>
+                      <Check className={cn('size-3 mr-1.5 flex-shrink-0', value === opt.value ? 'opacity-100' : 'opacity-0')} />
+                      <span className="truncate flex-1">{hasDistinctLabel ? opt.label : opt.value}</span>
+                      {hasDistinctLabel && (
+                        <span className="ml-1.5 flex-shrink-0 font-mono text-[11px] text-ink-faint">
+                          {opt.value}
+                        </span>
+                      )}
                     </CommandItem>
-                  ))}
+                  )
+                })}
               </CommandGroup>
               {showCustomOption && (
                 <>
@@ -535,6 +608,11 @@ function FilterCombobox({ label, options, value, onChange, disabled, allowAll, p
                 </>
               )}
             </CommandList>
+            {truncated && (
+              <div className="border-t border-line-subtle px-2.5 py-1.5 text-[11px] text-ink-faint">
+                仅展示最常见的 100 项，可直接输入其他值
+              </div>
+            )}
           </Command>
         </PopoverContent>
       </Popover>

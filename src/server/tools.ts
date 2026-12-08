@@ -392,15 +392,19 @@ export function createDbTools(
           if (f.type === 'option_select') {
             return { ...f, dataType: '', options: f.options ?? [] }
           }
+          if (f.type === 'aggregation') {
+            return { ...f, dataType: '' }
+          }
           try {
-            const data = await getColumnFilterData(connection, f.table, f.column)
+            const data = await getColumnFilterData(connection, f.table, f.column, { kind: f.type })
             return {
               ...f,
-              dataType: '',
+              dataType: data.dataType ?? '',
               enumValues: data.distinctValues ?? [],
+              enumOptions: data.enumOptions,
+              enumTruncated: data.enumTruncated,
               dateMin: data.dateMin,
               dateMax: data.dateMax,
-              rowCount: data.rowCount,
             }
           } catch (err) {
             console.warn(`[tools] Failed to get filter data for column ${f.table}.${f.column}:`, err)
@@ -428,7 +432,7 @@ export function createDbTools(
         highlight: z.boolean().optional().describe('是否为核心指标需要醒目展示'),
       })).describe('关键指标列表，最多 5 个'),
       chartSuggestion: z.object({
-        type: z.enum(['bar', 'line', 'pie', 'table']).describe('建议的可视化类型'),
+        type: z.enum(['bar', 'line', 'pie', 'area', 'table']).describe('建议的可视化类型'),
         xAxis: z.string().optional().describe('X 轴字段名'),
         yAxis: z.string().optional().describe('Y 轴字段名'),
         labelCol: z.string().optional().describe('最适合做分类/分组标签的列名（维度列），如日期、名称、类别'),

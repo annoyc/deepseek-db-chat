@@ -5,6 +5,7 @@ import { ToolCallStatus } from './ToolCallStatus'
 import { QueryPlanBlock } from './QueryPlanBlock'
 import { SqlConfirmBlock } from './SqlConfirmBlock'
 import { SmartFilterConfirmBlock } from './SmartFilterConfirmBlock'
+import { AnalysisReportCard } from './AnalysisReportCard'
 import { MarkdownContent } from './MarkdownContent'
 import { useVizPanel } from './VisualizationPanel'
 import { useSettings, type CollapseMode } from '@/hooks/useSettings'
@@ -86,6 +87,8 @@ interface MessageBubbleProps {
   questionText?: string
   isLatestTurn?: boolean
   vizMessageIds?: string[]
+  /** Render analysisReport inline when no SQL result exists in the session to host it in the side panel. */
+  showInlineReport?: boolean
   onOpenSettings?: () => void
 }
 
@@ -110,7 +113,8 @@ function StreamingIndicator({ text }: { text?: string }) {
 }
 
 
-function AssistantPartsView({ message, isStreaming, thinkingCollapseMode, toolCallCollapseMode, questionText, isLatestTurn, vizMessageIds, onOpenSettings }: MessageBubbleProps) {
+function AssistantPartsView({ message, isStreaming, thinkingCollapseMode, toolCallCollapseMode, questionText, isLatestTurn, vizMessageIds, showInlineReport, onOpenSettings }: MessageBubbleProps) {
+  const { draftMessage } = useChatStore()
   const parts = message.parts!
   const toolCalls = message.toolCalls ?? []
   let thinkingIdx = 0
@@ -168,6 +172,10 @@ function AssistantPartsView({ message, isStreaming, thinkingCollapseMode, toolCa
         vizMessageIds={vizMessageIds}
       />
 
+      {showInlineReport && message.analysisReport && (
+        <AnalysisReportCard report={message.analysisReport} showChartReason onQueryClick={draftMessage} />
+      )}
+
       {message.sqlConfirm && (
         <SqlConfirmBlock
           info={message.sqlConfirm}
@@ -180,22 +188,25 @@ function AssistantPartsView({ message, isStreaming, thinkingCollapseMode, toolCa
         <SmartFilterConfirmBlock
           info={message.smartFilterConfirm}
           messageId={message.id}
+          savedValues={message.smartFilterValues}
         />
       )}
     </div>
   )
 }
 
-function AssistantLegacyView({ message, isStreaming, thinkingCollapseMode, toolCallCollapseMode, questionText, isLatestTurn, vizMessageIds, onOpenSettings }: MessageBubbleProps) {
+function AssistantLegacyView({ message, isStreaming, thinkingCollapseMode, toolCallCollapseMode, questionText, isLatestTurn, vizMessageIds, showInlineReport, onOpenSettings }: MessageBubbleProps) {
+  const { draftMessage } = useChatStore()
   const nonSqlToolCalls = message.toolCalls?.filter((tc) => tc.name !== 'execute_sql' && tc.name !== 'smart_filter' && tc.name !== 'plan_query' && tc.name !== 'report_analysis') ?? []
   const planToolCalls = message.toolCalls?.filter((tc) => tc.name === 'plan_query') ?? []
   const hasThinking = Boolean(message.thinking)
   const hasToolCalls = nonSqlToolCalls.length > 0 || planToolCalls.length > 0
   const hasSqlConfirm = Boolean(message.sqlConfirm)
   const hasSmartFilterConfirm = Boolean(message.smartFilterConfirm)
+  const hasInlineReport = Boolean(showInlineReport && message.analysisReport)
   const hasContent = Boolean(message.content)
   const hasError = Boolean(message.error)
-  const hasAnyContent = hasThinking || hasToolCalls || hasSqlConfirm || hasSmartFilterConfirm || hasContent || hasError
+  const hasAnyContent = hasThinking || hasToolCalls || hasSqlConfirm || hasSmartFilterConfirm || hasInlineReport || hasContent || hasError
 
   if (!hasAnyContent) return null
 
@@ -241,6 +252,10 @@ function AssistantLegacyView({ message, isStreaming, thinkingCollapseMode, toolC
         vizMessageIds={vizMessageIds}
       />
 
+      {hasInlineReport && message.analysisReport && (
+        <AnalysisReportCard report={message.analysisReport} showChartReason onQueryClick={draftMessage} />
+      )}
+
       {hasSqlConfirm && (
         <SqlConfirmBlock
           info={message.sqlConfirm!}
@@ -253,13 +268,14 @@ function AssistantLegacyView({ message, isStreaming, thinkingCollapseMode, toolC
         <SmartFilterConfirmBlock
           info={message.smartFilterConfirm!}
           messageId={message.id}
+          savedValues={message.smartFilterValues}
         />
       )}
     </div>
   )
 }
 
-export function MessageBubble({ message, isStreaming, questionText, isLatestTurn, vizMessageIds, onOpenSettings }: MessageBubbleProps) {
+export function MessageBubble({ message, isStreaming, questionText, isLatestTurn, vizMessageIds, showInlineReport, onOpenSettings }: MessageBubbleProps) {
   const { thinkingCollapseMode, toolCallCollapseMode } = useSettings()
 
   if (message.role === 'user') {
@@ -280,7 +296,7 @@ export function MessageBubble({ message, isStreaming, questionText, isLatestTurn
 
   // Show loading indicator when streaming and message has no content yet
   const hasContent = message.parts && message.parts.length > 0
-  const hasLegacyContent = message.content || message.thinking || (message.toolCalls && message.toolCalls.length > 0) || message.sqlConfirm || message.smartFilterConfirm || message.error
+  const hasLegacyContent = message.content || message.thinking || (message.toolCalls && message.toolCalls.length > 0) || message.sqlConfirm || message.smartFilterConfirm || (showInlineReport && message.analysisReport) || message.error
 
   if (isStreaming && !hasContent && !hasLegacyContent) {
     return <StreamingIndicator text={message.statusText} />
@@ -296,6 +312,7 @@ export function MessageBubble({ message, isStreaming, questionText, isLatestTurn
         questionText={questionText}
         isLatestTurn={isLatestTurn}
         vizMessageIds={vizMessageIds}
+        showInlineReport={showInlineReport}
         onOpenSettings={onOpenSettings}
       />
     )
@@ -310,6 +327,7 @@ export function MessageBubble({ message, isStreaming, questionText, isLatestTurn
       questionText={questionText}
       isLatestTurn={isLatestTurn}
       vizMessageIds={vizMessageIds}
+      showInlineReport={showInlineReport}
       onOpenSettings={onOpenSettings}
     />
   )

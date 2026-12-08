@@ -1,11 +1,12 @@
-import { useMemo, memo } from 'react'
+import { memo } from 'react'
 import { TrendingUp, TrendingDown, Minus, Lightbulb } from 'lucide-react'
-import type { AnalysisReport, AnalysisMetric, SqlResultInfo } from '@/lib/types'
-import { ResultChart, type ChartType, type ChartHint } from './ResultChart'
+import type { AnalysisReport, AnalysisMetric } from '@/lib/types'
+import { cn } from '@/lib/utils'
 
 interface AnalysisReportCardProps {
   report: AnalysisReport
-  result?: SqlResultInfo
+  /** Show chartSuggestion.reason when the report is rendered without a linked chart header. */
+  showChartReason?: boolean
   onQueryClick?: (query: string) => void
 }
 
@@ -26,9 +27,18 @@ function MetricItem({ metric }: { metric: AnalysisMetric }) {
   const hasTrend = metric.trend || metric.changePercent != null
 
   return (
-    <div className="rounded-lg border border-line bg-surface px-2.5 py-2 flex items-center gap-2">
+    <div
+      className={cn(
+        'rounded-lg border px-2.5 py-2 flex items-center gap-2',
+        metric.highlight
+          ? 'border-primary/35 bg-primary/5'
+          : 'border-line bg-surface',
+      )}
+    >
       <div className="flex-1 min-w-0">
-        <span className="text-[11px] text-ink-muted font-medium truncate block">{metric.name}</span>
+        <span className={cn('text-[11px] font-medium truncate block', metric.highlight ? 'text-primary' : 'text-ink-muted')}>
+          {metric.name}
+        </span>
         <div className="flex items-baseline gap-1">
           <span className="text-sm font-semibold text-ink tracking-tight">{metric.value}</span>
           {metric.unit && <span className="text-[11px] text-ink-faint">{metric.unit}</span>}
@@ -48,30 +58,21 @@ function MetricItem({ metric }: { metric: AnalysisMetric }) {
   )
 }
 
-export const AnalysisReportCard = memo(function AnalysisReportCard({ report, result, onQueryClick }: AnalysisReportCardProps) {
-  const gridCols = report.metrics.length <= 2
+export const AnalysisReportCard = memo(function AnalysisReportCard({
+  report,
+  showChartReason = false,
+  onQueryClick,
+}: AnalysisReportCardProps) {
+  const metrics = Array.isArray(report.metrics) ? report.metrics : []
+  const nextQueries = Array.isArray(report.nextQueries) ? report.nextQueries : []
+
+  const gridCols = metrics.length <= 2
     ? 'grid-cols-2'
-    : report.metrics.length <= 3
+    : metrics.length <= 3
       ? 'grid-cols-3'
       : 'grid-cols-2 sm:grid-cols-4'
 
-  const suggestion = report.chartSuggestion
-  const canRenderChart = !!(result && suggestion && suggestion.type !== 'table')
-
-  const chartHint = useMemo<ChartHint | undefined>(() => {
-    if (!canRenderChart) return undefined
-    return {
-      xAxis: suggestion!.xAxis,
-      yAxis: suggestion!.yAxis,
-      labelCol: suggestion!.labelCol ?? result?.chartColumnHint?.labelCol,
-      valueCols: suggestion!.valueCols ?? result?.chartColumnHint?.valueCols,
-    }
-  }, [canRenderChart, suggestion, result?.chartColumnHint])
-
-  const analysisChartType = useMemo<ChartType | undefined>(() => {
-    if (!canRenderChart || !result || !suggestion) return undefined
-    return suggestion.type as ChartType
-  }, [canRenderChart, result, suggestion])
+  const chartReason = showChartReason ? report.chartSuggestion?.reason?.trim() : ''
 
   return (
     <div className="rounded-xl border border-line bg-gradient-to-b from-surface-muted/80 to-surface overflow-hidden animate-in fade-in slide-in-from-bottom-3 duration-400">
@@ -79,33 +80,27 @@ export const AnalysisReportCard = memo(function AnalysisReportCard({ report, res
       <div className="px-3 pt-2.5 pb-1.5">
         <p className="mb-1 text-xs text-amber-700 dark:text-amber-400">AI 分析 · 请结合查询结果核对</p>
         <p className="text-xs text-ink-secondary font-medium leading-relaxed">{report.summary}</p>
+        {chartReason && (
+          <p className="mt-1 text-[11px] text-ink-faint leading-relaxed">视图建议：{chartReason}</p>
+        )}
       </div>
 
       {/* Metric Cards */}
-      {report.metrics.length > 0 && (
+      {metrics.length > 0 && (
         <div className={`grid ${gridCols} gap-2 px-3 pb-2`}>
-          {report.metrics.map((m, i) => (
-            <MetricItem key={i} metric={m} />
+          {metrics.map((m, i) => (
+            <MetricItem key={`${m.name}-${i}`} metric={m} />
           ))}
         </div>
       )}
 
-      {/* Chart */}
-      {canRenderChart && result && analysisChartType && (
-        <div className="px-3 pb-2">
-          <div className="rounded-lg border border-line-subtle bg-surface-muted/60 p-2">
-            <ResultChart result={result} defaultChartType={analysisChartType} chartHint={chartHint} />
-          </div>
-        </div>
-      )}
-
       {/* Next Queries */}
-      {report.nextQueries && report.nextQueries.length > 0 && onQueryClick && (
+      {nextQueries.length > 0 && onQueryClick && (
         <div className="border-t border-line-subtle px-3 py-2">
           <div className="flex items-start gap-2 text-xs">
             <Lightbulb className="w-3.5 h-3.5 text-amber-500 mt-0.5 flex-shrink-0" />
             <div className="flex flex-wrap gap-1.5">
-              {report.nextQueries.map((q, i) => (
+              {nextQueries.map((q, i) => (
                 <button
                   key={i}
                   onClick={() => onQueryClick(q)}

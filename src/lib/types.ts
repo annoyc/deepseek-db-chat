@@ -99,6 +99,13 @@ export interface SmartFilterConfirmInfo {
   revisionFeedback?: string
 }
 
+export interface FilterEnumOption {
+  /** Authoritative value stored in the database column. */
+  value: string
+  /** Optional human-readable label (from dictionary table or column comment). */
+  label?: string
+}
+
 export interface SuggestedFilter {
   type: 'date_range' | 'enum_select' | 'option_select' | 'aggregation'
   table: string
@@ -106,12 +113,14 @@ export interface SuggestedFilter {
   label: string
   dataType: string
   enumValues?: string[]
+  /** Structured enum options carrying both stored DB value and optional display label. */
+  enumOptions?: FilterEnumOption[]
+  /** True when distinct values exceeded the fetched limit (top 100 by frequency). */
+  enumTruncated?: boolean
   options?: string[]
   dateMin?: string
   dateMax?: string
   rowCount?: number
-  fkRelatedTable?: string
-  fkRelatedValues?: string[]
   defaultRange?: string
   aggregationOptions?: string[]
   defaultValue?: string
@@ -164,7 +173,7 @@ export interface AnalysisReport {
   summary: string
   metrics: AnalysisMetric[]
   chartSuggestion?: {
-    type: 'bar' | 'line' | 'pie' | 'table'
+    type: 'bar' | 'line' | 'pie' | 'area' | 'table'
     xAxis?: string
     yAxis?: string
     labelCol?: string

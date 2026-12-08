@@ -10,6 +10,8 @@ import { InfoHint } from '@/components/ui/info-hint'
 
 interface ResultTableProps {
   result: SqlResultInfo
+  /** Hide the inline chart tab when a primary chart is already shown above the table. */
+  hideChartTab?: boolean
 }
 
 type ViewMode = 'table' | 'chart' | 'summary'
@@ -37,9 +39,11 @@ function exportCSV(columns: string[], rows: Record<string, unknown>[], filename 
   URL.revokeObjectURL(url)
 }
 
-export function ResultTable({ result }: ResultTableProps) {
+export function ResultTable({ result, hideChartTab = false }: ResultTableProps) {
   const isKpi = isKpiResult(result)
   const [viewMode, setViewMode] = useState<ViewMode>(isKpi ? 'summary' : 'table')
+  const effectiveViewMode: ViewMode = hideChartTab && viewMode === 'chart' ? 'table' : viewMode
+  const visibleModes: readonly ViewMode[] = hideChartTab ? ['table', 'summary'] : ['table', 'chart', 'summary']
   const [sortCol, setSortCol] = useState<string | null>(null)
   const [sortDir, setSortDir] = useState<SortDir>(null)
   const [copied, setCopied] = useState(false)
@@ -135,14 +139,14 @@ export function ResultTable({ result }: ResultTableProps) {
           )}
         </div>
         <div className="flex items-center rounded-md overflow-hidden border border-line">
-          {(['table', 'chart', 'summary'] as const).map((mode, i) => (
+          {visibleModes.map((mode, i) => (
             <button
               key={mode}
               onClick={() => setViewMode(mode)}
               className={cn(
                 'px-2.5 py-1 text-xs font-medium transition-colors',
                 i > 0 && 'border-l border-line',
-                viewMode === mode
+                effectiveViewMode === mode
                   ? 'bg-primary text-primary-foreground'
                   : 'bg-surface text-ink-muted hover:bg-surface-hover',
               )}
@@ -160,7 +164,7 @@ export function ResultTable({ result }: ResultTableProps) {
       )}
       {copyError && <p role="alert" className="px-3 pt-2 text-xs text-red-600 dark:text-red-400">{copyError}</p>}
 
-      {viewMode === 'table' ? (
+      {effectiveViewMode === 'table' ? (
         columns.length > 0 && rows.length > 0 ? (
           <div className="subtle-scrollbar max-h-80 overflow-auto px-3 pb-2">
             <table className="w-full text-xs border-separate border-spacing-0">
@@ -235,7 +239,7 @@ export function ResultTable({ result }: ResultTableProps) {
             {rowCount === 0 ? '查询成功，无返回数据' : '执行成功'}
           </div>
         )
-      ) : viewMode === 'chart' ? (
+      ) : effectiveViewMode === 'chart' ? (
         <div className="p-3">
           <ResultChart result={result} />
         </div>
@@ -249,7 +253,7 @@ export function ResultTable({ result }: ResultTableProps) {
         </div>
       )}
 
-      {viewMode === 'table' && rows.length > 100 && (
+      {effectiveViewMode === 'table' && rows.length > 100 && (
         <div className="flex items-center justify-between gap-2 px-3 py-2 text-xs text-ink-muted border-t border-line-subtle">
           <span>第 {currentPage.start + 1}–{currentPage.end} 行 / 已返回 {rows.length} 行</span>
           <div className="flex items-center gap-2">

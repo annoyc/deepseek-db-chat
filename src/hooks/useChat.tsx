@@ -1,16 +1,16 @@
 import { useState, useCallback, useRef, useEffect, useMemo, createContext, useContext } from 'react'
-import type { ChatMessage, ChatSession, StreamChunk, ToolCallInfo, SqlResultInfo, MessagePart, ExecutionLogEntry, FilterValue, SuggestedFilter, TokenUsage } from '@/lib/types'
+import type { AnalysisReport, ChatMessage, ChatSession, StreamChunk, ToolCallInfo, SqlResultInfo, MessagePart, ExecutionLogEntry, FilterValue, SuggestedFilter, TokenUsage } from '@/lib/types'
 import { sumTokenUsage } from '@/lib/usage'
 import { generateId } from '@/lib/utils'
-import { sanitizeModelData } from '@/lib/masking'
 import { formatSqlResultForAI } from '@/lib/analysis-result'
+import { formatAnalysisReportForCheck } from '@/lib/analysis-report'
+import { buildSmartFilterPrompt } from '@/lib/smart-filter'
 import { buildAnswerCheckEvidence, buildAnswerCorrection } from '@/lib/answer-check'
 import { useSessionPersistence } from './useSessionPersistence'
 import type { PersistenceState } from '@/lib/session-storage'
 import { chatStream } from '@/server/functions/chat'
 import { confirmAndExecuteSql } from '@/server/functions/confirm-sql'
 import { classifyHallucination } from '@/server/functions/classify-hallucination'
-import { classifyChartColumns } from '@/server/functions/classify-chart-columns'
 import { generateAiTitle } from '@/server/functions/generate-title'
 import { submitFeedbackFn } from '@/server/functions/feedback'
 import { findTurnContext, trimExecutionLogForPrefix, type AnswerFeedback } from '@/lib/message-actions'
@@ -26,7 +26,7 @@ interface StreamingBuffer {
   text: string
   toolCalls: ToolCallInfo[]
   parts: MessagePart[]
-  analysisReport?: unknown
+  analysisReport?: AnalysisReport
   statusText: string
   errorText: string
   usage?: TokenUsage
@@ -136,7 +136,7 @@ function flushBufferToMessage(msg: ChatMessage, buffer: StreamingBuffer, priorUs
   if (buffer.errorText) updated.error = buffer.errorText
   updated.toolCalls = buffer.toolCalls.length > 0 ? [...buffer.toolCalls] : updated.toolCalls
   updated.parts = buffer.parts.length > 0 ? [...buffer.parts] : updated.parts
-  if (buffer.analysisReport) updated.analysisReport = buffer.analysisReport as ChatMessage['analysisReport']
+  if (buffer.analysisReport) updated.analysisReport = buffer.analysisReport
   const combinedUsage = sumTokenUsage([priorUsage, buffer.usage])
   if (combinedUsage) updated.usage = combinedUsage
   if (buffer.contextUsage) updated.contextUsage = buffer.contextUsage
@@ -589,8 +589,12 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       })
     }
 
-    // Hallucination detection
+    // Hallucination detection (covers both narrative prose and structured report metrics)
     const assistantContent = buffer.text
+    const reportCheckText = formatAnalysisReportForCheck(buffer.analysisReport)
+    const checkableContent = [assistantContent, reportCheckText ? `【结构化分析报告】\n${reportCheckText}` : '']
+      .filter(Boolean)
+      .join('\n\n')
     // Whether there is prior SQL execution context (distinct from the `isContinuation`
     // parameter which marks confirm/revise/error-retry continuations at the API level).
     const isSqlResultMessage = /^以下SQL(?:已执行完成|执行失败)/.test(message)
@@ -599,12 +603,12 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       isSqlResultMessage ? message : currentSession?.messages.filter((m) => m.sqlResult).slice(-1).map((m) => formatSqlResultForAI(m.sqlConfirm?.sql ?? '', m.sqlResult!)).join('\n'),
       [...(currentSession?.messages.flatMap((m) => m.toolCalls ?? []) ?? []), ...buffer.toolCalls],
     )
-    if (retryCount < 1 && !hasSqlConfirm && !hasSmartFilterConfirm && assistantContent.length > 30) {
+    if (retryCount < 1 && !hasSqlConfirm && !hasSmartFilterConfirm && (assistantContent.length > 30 || Boolean(reportCheckText))) {
       try {
         const classification = await classifyHallucination({
           signal: controller.signal,
           data: {
-            assistantContent,
+            assistantContent: checkableContent,
             hasToolCalls,
             isContinuation: hasExecutionContext,
             evidence: answerEvidence,
@@ -631,6 +635,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
             lastMsg.content = ''
             lastMsg.parts = []
             lastMsg.toolCalls = []
+            lastMsg.analysisReport = undefined
             lastMsg.contextUsage = undefined
             if (accumulatedUsage) lastMsg.usage = accumulatedUsage
             messages[messages.length - 1] = lastMsg
@@ -640,7 +645,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
           const correctiveMessage = buildAnswerCorrection(answerEvidence)
           const newHistory = [
             ...history,
-            { role: 'assistant' as const, content: assistantContent },
+            { role: 'assistant' as const, content: checkableContent },
             { role: 'user' as const, content: correctiveMessage },
           ]
           return await processStreamRef.current!(sessionId, connectionId, correctiveMessage, newHistory, retryCount + 1, true, undefined, executionLogOverride, accumulatedUsage)
@@ -1017,29 +1022,6 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         return { ...s, messages, executionLog }
       })
 
-      if (result.columns.length >= 2 && result.rowCount > 0) {
-        classifyChartColumns({
-          data: {
-            columns: result.columns,
-            sampleRows: sanitizeModelData(result.rows.slice(0, 3)) as Record<string, unknown>[],
-            ...aiRequest,
-            sessionId: activeSessionId,
-          },
-        }).then((classification) => {
-          if (!classification) return
-          updateSession(activeSessionId, (s) => ({
-            ...s,
-            messages: s.messages.map((m) =>
-              m.id === messageId && m.sqlResult
-                ? { ...m, sqlResult: { ...m.sqlResult, chartColumnHint: classification } }
-                : m,
-            ),
-          }))
-        }).catch((err) => {
-          console.warn('[confirmSql] Chart column classification failed:', err)
-        })
-      }
-
       await runContinuation(activeSessionId, activeConnectionId, formatSqlResultForAI(message.sqlConfirm.sql, result), messageId)
     } catch (err) {
       const cancelled = controller.signal.aborted
@@ -1059,7 +1041,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         setStreamingSessionId((current) => current === activeSessionId ? null : current)
       }
     }
-  }, [isStreaming, activeSessionId, activeConnectionId, updateSession, runContinuation, getFullConnection, confirmAndExecuteSql, sqlPermission, aiRequest])
+  }, [isStreaming, activeSessionId, activeConnectionId, updateSession, runContinuation, getFullConnection, confirmAndExecuteSql, sqlPermission])
 
   const cancelSql = useCallback((messageId: string) => {
     if (!activeSessionId) return
@@ -1154,19 +1136,21 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     })
 
     // Build enhanced prompt from filter values
-    const enhancedPrompt = buildEnhancedPrompt(originalQuery, message.smartFilterConfirm.suggestedFilters, filterValues)
+    const enhancedPrompt = buildSmartFilterPrompt(originalQuery, message.smartFilterConfirm.suggestedFilters, filterValues)
 
-    updateSession(activeSessionId, (s) => {
-      const messages = s.messages.map((m) => {
-        if (m.id === messageId && m.smartFilterConfirm?.status === 'confirmed') {
-          return { ...m, smartFilterConfirm: { ...m.smartFilterConfirm, status: 'done' as const } }
-        }
-        return m
+    try {
+      await runContinuation(activeSessionId, activeConnectionId, enhancedPrompt, messageId)
+    } finally {
+      updateSession(activeSessionId, (s) => {
+        const messages = s.messages.map((m) => {
+          if (m.id === messageId && m.smartFilterConfirm?.status === 'confirmed') {
+            return { ...m, smartFilterConfirm: { ...m.smartFilterConfirm, status: 'done' as const } }
+          }
+          return m
+        })
+        return { ...s, messages }
       })
-      return { ...s, messages }
-    })
-
-    await runContinuation(activeSessionId, activeConnectionId, enhancedPrompt, messageId)
+    }
   }, [isStreaming, activeSessionId, activeConnectionId, updateSession, runContinuation])
 
   const cancelSmartFilter = useCallback(async (messageId: string) => {
@@ -1432,55 +1416,6 @@ function formatSqlErrorForAI(sql: string, errorMsg: string): string {
     '3. 调用 execute_sql 提交修正后的 SQL',
     '重要：禁止盲目重试相同的 SQL，必须基于错误分析做出有针对性的修改。',
   ].join('\n')
-}
-
-/**
- * Build an enhanced prompt from smart filter values.
- * Formats user-adjusted filter parameters as structured text
- * that the AI agent can use to generate more precise SQL.
- */
-function buildEnhancedPrompt(originalQuery: string, filters: SuggestedFilter[], values: Record<number, FilterValue>): string {
-  const paramLines: string[] = []
-
-  for (const [index, filter] of filters.entries()) {
-    const fv = values[index]
-    if (!fv) continue
-
-    switch (filter.type) {
-      case 'date_range':
-        if (fv.dateRange) {
-          paramLines.push(`- 时间范围: ${filter.table}.${filter.column} BETWEEN '${fv.dateRange.start}' AND '${fv.dateRange.end}'`)
-        }
-        break
-      case 'enum_select':
-        if (fv.enumValue) {
-          paramLines.push(`- 筛选条件: ${filter.table}.${filter.column} = '${fv.enumValue}'`)
-        }
-        break
-      case 'option_select':
-        if (fv.optionValue) {
-          paramLines.push(`- ${filter.label}: ${fv.optionValue}`)
-        }
-        break
-      case 'aggregation':
-        if (fv.aggregation) {
-          const groupByHint: Record<string, string> = {
-            '按日': `DATE(${filter.table}.${filter.column})`,
-            '按周': `YEARWEEK(${filter.table}.${filter.column})`,
-            '按月': `DATE_FORMAT(${filter.table}.${filter.column}, '%Y-%m')`,
-            '按季度': `CONCAT(YEAR(${filter.table}.${filter.column}), '-Q', QUARTER(${filter.table}.${filter.column}))`,
-            '按年': `YEAR(${filter.table}.${filter.column})`,
-          }
-          const groupExpr = groupByHint[fv.aggregation] ?? fv.aggregation
-          paramLines.push(`- 聚合方式: ${fv.aggregation} (GROUP BY ${groupExpr})`)
-        }
-        break
-    }
-  }
-
-  if (paramLines.length === 0) return '请继续帮我查询。'
-
-  return `用户已确认筛选参数，请基于以下结构化参数生成精确的 SQL 查询：\n\n原始查询: ${originalQuery}\n\n[筛选参数]\n${paramLines.join('\n')}`
 }
 
 export function useChatStore(): ChatState {

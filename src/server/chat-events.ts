@@ -1,6 +1,7 @@
 import { parseSuspendedState } from '@/core'
 import type { AgentSuspendedState, ResumeParams, StreamEvent, Usage } from '@/core'
-import type { AnalysisReport, StreamChunk, SuggestedFilter } from '@/lib/types'
+import type { StreamChunk, SuggestedFilter } from '@/lib/types'
+import { parseAnalysisReport } from '@/lib/analysis-report'
 import { normalizeModelUsage } from '@/lib/usage'
 
 export interface ChatResumeInput {
@@ -89,10 +90,10 @@ export function createChatEventMapper() {
         const { name } = event
         if (name === 'report_analysis' && !event.error) {
           const args = argsById.get(event.toolCallId) ?? {}
-          chunks.push({
-            type: 'analysis-report',
-            report: { summary: args.summary, metrics: args.metrics, chartSuggestion: args.chartSuggestion, nextQueries: args.nextQueries } as AnalysisReport,
-          })
+          const report = parseAnalysisReport(args)
+          if (report) {
+            chunks.push({ type: 'analysis-report', report })
+          }
         }
         // A SQL statement awaiting confirmation stays open until the user decides.
         if (event.suspended && name === 'execute_sql') return chunks

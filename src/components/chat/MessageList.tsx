@@ -64,11 +64,14 @@ export function MessageList({ messages, onOpenSettings }: MessageListProps) {
     <div className="relative h-full">
     <div ref={containerRef} onScroll={handleScroll} className="subtle-scrollbar relative h-full overflow-y-auto overflow-x-hidden px-4 py-5 md:px-6 lg:px-[6%] 2xl:px-[12%]">
       <div className="mx-auto max-w-4xl space-y-4 2xl:max-w-5xl">
-        {messages.map((message) => {
+        {messages.map((message, idx) => {
           const turn = message.role === 'assistant' ? findTurnContext(messages, message.id) : null
           const turnVizIds = turn
             ? turn.turnMessages.filter((m) => m.role === 'assistant' && Boolean(m.sqlResult)).map((m) => m.id)
             : []
+          const hasPriorSqlResult = message.role === 'assistant' && Boolean(message.analysisReport)
+            ? messages.slice(0, idx + 1).some((m) => m.role === 'assistant' && Boolean(m.sqlResult))
+            : false
           return (
             <Fragment key={message.id}>
               <MessageBubble
@@ -77,6 +80,7 @@ export function MessageList({ messages, onOpenSettings }: MessageListProps) {
                 questionText={turn?.userMessage?.content}
                 isLatestTurn={turn?.isLatestTurn ?? true}
                 vizMessageIds={turnVizIds.length > 0 ? turnVizIds : undefined}
+                showInlineReport={Boolean(message.analysisReport && !hasPriorSqlResult)}
                 onOpenSettings={onOpenSettings}
               />
               {message.role === 'assistant' && message.answerDuration != null && (

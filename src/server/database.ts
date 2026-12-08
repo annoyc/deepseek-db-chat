@@ -1,5 +1,11 @@
 import mysql from 'mysql2/promise'
-import type { DatabaseConnection, SqlResultInfo } from '@/lib/types'
+import type { DatabaseConnection, FilterEnumOption, SqlResultInfo } from '@/lib/types'
+import {
+  buildColumnEnumOptions,
+  isMysqlStringDataType,
+  parseCommentValueMappings,
+  parseMysqlEnumOrSet,
+} from '@/lib/smart-filter'
 import { isDemoConnectionId } from '@/lib/demo-connection'
 import { MAX_POOL_SIZE, QUERY_TIMEOUT_MS, MAX_RESULT_ROWS } from '@/lib/constants'
 import { prepareSqlForExecution } from '@/lib/sql-guard'
@@ -684,14 +690,9 @@ async function getForeignKeys(connection: DatabaseConnection, tableName: string)
  *   "0-未审核 1-已审核 2-已拒绝"
  */
 function extractValueMappings(comment: string): string | null {
-  // Match patterns like "0=正常", "1:VIP", "0-未审核"
-  const mappingPattern = /(\d+)\s*[=:：\-]\s*([^\d,;，；、\s][^,;，；、\d]*)/g
-  const mappings: string[] = []
-  let match: RegExpExecArray | null
-  while ((match = mappingPattern.exec(comment)) !== null) {
-    mappings.push(`${match[1]}=${match[2].trim()}`)
-  }
-  return mappings.length >= 2 ? mappings.join(', ') : null
+  const map = parseCommentValueMappings(comment)
+  if (map.size < 2) return null
+  return [...map.entries()].map(([k, v]) => `${k}=${v}`).join(', ')
 }
 
 /**
@@ -699,12 +700,7 @@ function extractValueMappings(comment: string): string | null {
  * e.g. "enum('active','inactive','pending')" → ['active','inactive','pending']
  */
 function parseEnumOptions(columnType: string): string[] | null {
-  const match = String(columnType).match(/^(?:enum|set)\(([^)]+)\)$/i)
-  if (!match) return null
-  return match[1]
-    .split(',')
-    .map(v => v.trim().replace(/^'|'$/g, ''))
-    .filter(v => v.length > 0)
+  return parseMysqlEnumOrSet(columnType)?.values ?? null
 }
 
 export async function getTableSchema(connection: DatabaseConnection, tableName: string, dictCacheOverride?: DictCache): Promise<string> {
@@ -1156,15 +1152,20 @@ async function columnExists(connection: DatabaseConnection, tableName: string, c
   return ((rows as Record<string, unknown>[])[0]?.cnt as number) > 0
 }
 
+const FILTER_ENUM_LIMIT = 100
+
 export async function getColumnFilterData(
   connection: DatabaseConnection,
   tableName: string,
   columnName: string,
+  options?: { kind?: 'date_range' | 'enum_select' },
 ): Promise<{
+  dataType?: string
   dateMin?: string
   dateMax?: string
   distinctValues?: string[]
-  rowCount?: number
+  enumOptions?: FilterEnumOption[]
+  enumTruncated?: boolean
 }> {
   const pool = getPool(connection)
 
@@ -1177,35 +1178,39 @@ export async function getColumnFilterData(
   }
 
   const result: {
+    dataType?: string
     dateMin?: string
     dateMax?: string
     distinctValues?: string[]
-    rowCount?: number
+    enumOptions?: FilterEnumOption[]
+    enumTruncated?: boolean
   } = {}
 
   try {
-    // Always get row count
-    const [countRows] = await queryWithTimeout(pool,
-      `SELECT COUNT(*) AS cnt FROM \`${tableName}\``,
-    )
-    result.rowCount = Number((countRows as Record<string, unknown>[])[0]?.cnt ?? 0)
-
-    // Get column data type to determine which queries to run
+    // Get column metadata (including comment for code->label mapping)
     const [colInfo] = await queryWithTimeout(pool,
-      `SELECT DATA_TYPE, COLUMN_TYPE FROM INFORMATION_SCHEMA.COLUMNS
+      `SELECT DATA_TYPE, COLUMN_TYPE, COLUMN_COMMENT FROM INFORMATION_SCHEMA.COLUMNS
        WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND COLUMN_NAME = ?`,
       [connection.database, tableName, columnName],
     )
     const info = (colInfo as Record<string, unknown>[])[0]
     if (!info) return result
 
-    const dataType = (info.DATA_TYPE as string).toLowerCase()
-    const columnType = (info.COLUMN_TYPE as string).toLowerCase()
+    const dataType = String(info.DATA_TYPE ?? '').toLowerCase()
+    const columnType = String(info.COLUMN_TYPE ?? '')
+    const columnComment = String(info.COLUMN_COMMENT ?? '')
+    result.dataType = dataType
+
     const isDateType = ['date', 'datetime', 'timestamp'].includes(dataType)
-    const isEnumType = columnType.startsWith('enum') || columnType.startsWith('set')
+    const schemaEnum = parseMysqlEnumOrSet(columnType)
+    const isEnumType = schemaEnum !== null
+    const kind = options?.kind
+
+    const shouldQueryDateBounds = kind === 'date_range' || (kind === undefined && isDateType)
+    const shouldQueryDistinct = kind === 'enum_select' || (kind === undefined && (isEnumType || !isDateType))
 
     // MIN/MAX for date-like columns
-    if (isDateType) {
+    if (shouldQueryDateBounds && isDateType) {
       const [rangeRows] = await queryWithTimeout(pool,
         `SELECT MIN(\`${columnName}\`) AS min_val, MAX(\`${columnName}\`) AS max_val FROM \`${tableName}\``,
       )
@@ -1214,21 +1219,58 @@ export async function getColumnFilterData(
       if (range?.max_val) result.dateMax = String(range.max_val)
     }
 
-    // DISTINCT values for ENUM/SET columns or columns with low cardinality
-    if (isEnumType || !isDateType) {
-      try {
-        const [distinctRows] = await queryWithTimeout(pool,
-          `SELECT DISTINCT \`${columnName}\` AS val FROM \`${tableName}\`
-           WHERE \`${columnName}\` IS NOT NULL AND \`${columnName}\` != ''
-           ORDER BY 1 LIMIT 100`,
-        )
-        result.distinctValues = (distinctRows as Record<string, unknown>[])
-          .map(r => String(r.val))
-          .filter(v => v.length > 0)
-      } catch (distinctErr) {
-        console.warn(`[database] Distinct values query failed for ${tableName}.${columnName}:`, distinctErr)
-        result.distinctValues = []
+    // Enum values ordered by frequency with dictionary/comment label enrichment
+    if (shouldQueryDistinct) {
+      let dbValues: string[] = []
+      if (schemaEnum?.kind !== 'set') {
+        try {
+          // Only exclude empty string on string columns; on numeric columns `col != ''`
+          // coerces '' to 0 in MySQL and silently drops status code 0!
+          const whereClause = isMysqlStringDataType(dataType)
+            ? `WHERE \`${columnName}\` IS NOT NULL AND \`${columnName}\` != ''`
+            : `WHERE \`${columnName}\` IS NOT NULL`
+          const [distinctRows] = await queryWithTimeout(pool,
+            `SELECT \`${columnName}\` AS val, COUNT(*) AS cnt FROM \`${tableName}\`
+             ${whereClause}
+             GROUP BY \`${columnName}\`
+             ORDER BY cnt DESC, \`${columnName}\` ASC
+             LIMIT ${FILTER_ENUM_LIMIT + 1}`,
+          )
+          dbValues = (distinctRows as Record<string, unknown>[])
+            .map(r => (r.val === null || r.val === undefined ? '' : String(r.val)))
+            .filter(v => v.length > 0)
+        } catch (distinctErr) {
+          console.warn(`[database] Distinct values query failed for ${tableName}.${columnName}:`, distinctErr)
+          dbValues = []
+        }
       }
+
+      // Reuse dictionary cache (lazy-init if not populated yet) and column comment mappings
+      let dictEntries: DictEntry[] | null = null
+      try {
+        let cachedDict = dictCaches.get(connection.id)
+        if (!cachedDict) {
+          const tables = await listTables(connection)
+          cachedDict = await getOrInitDictCache(pool, connection, tables)
+        }
+        if (cachedDict.cache.size > 0) {
+          dictEntries = lookupDictEntries(cachedDict.cache, tableName, columnName)
+        }
+      } catch (dictErr) {
+        console.warn('[database] Dict lookup skipped for smart_filter:', dictErr)
+      }
+
+      const commentMappings = parseCommentValueMappings(columnComment)
+      const built = buildColumnEnumOptions({
+        dbValues,
+        schemaEnum,
+        dictEntries,
+        commentMappings,
+        limit: FILTER_ENUM_LIMIT,
+      })
+      result.distinctValues = built.distinctValues
+      result.enumOptions = built.enumOptions
+      result.enumTruncated = built.enumTruncated
     }
   } catch (err) {
     console.warn('[database] Column filter data query failed:', err)
